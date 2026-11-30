@@ -1,6 +1,6 @@
 # Instant Messaging Extension
 
-> Last updated: November 11, 2026
+> Last updated: November 30, 2026
 
 > **Conformance language:** The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC 2119](https://datatracker.ietf.org/doc/html/rfc2119).
 
@@ -395,7 +395,7 @@ repeat count times:
 | 14 | `InvalidImage` | A buddy icon is not an accepted format, cannot be decoded, or exceeds the server's dimension or frame limits (see [Buddy Icons](Capabilities-Buddy-Icons.md)) |
 | 15–16 | | Reserved for the [messaging identity draft](Capabilities-Messaging-Identity.md) (`NoDeviceKeys`, `BadSignature`) |
 | 17 | | Reserved for the [message requests draft](Capabilities-Messaging-Requests.md) (`Requested`) |
-| 18–19 | | Reserved for version 2 of the [messaging identity draft](Capabilities-Messaging-Identity.md) (`Withdrawn`, `Stale`) |
+| 18–20 | | Reserved for version 2 of the [messaging identity draft](Capabilities-Messaging-Identity.md) (`Withdrawn`, `Stale`, `Reset`) |
 
 `MessageTooLong` exists because it is the one refusal a client can act on precisely: it knows exactly which message was rejected and can offer to split or trim it, where a generic failure leaves it able only to report that something went wrong. Servers predating this code return a failure with `FieldError` text and no reason code, so clients MUST treat an oversize body as rejected on the error code alone and use the reason code only to improve the message they show.
 
@@ -933,7 +933,7 @@ A conforming messaging server:
 
 ## Implementation Notes
 
-- **Reference allocations.** In the Janus reference server the capability bits, access bit, transactions, and fields are allocated as in this document. The numbers reserved for the [messaging identity draft](Capabilities-Messaging-Identity.md) (capability bits 13 and 15, transactions 833–834, fields `0x061F`, `0x0628`–`0x062B` and `0x0658`–`0x065C`, reason codes 15, 16, 18 and 19) and for the [message requests draft](Capabilities-Messaging-Requests.md) (transactions 829–832, fields `0x0625` and `0x0650`–`0x0657`, reason code 17) are not implemented, and Janus confirms neither bit.
+- **Reference allocations.** In the Janus reference server the capability bits, access bit, transactions, and fields are allocated as in this document. The numbers reserved for the [messaging identity draft](Capabilities-Messaging-Identity.md) (capability bits 13 and 15, transactions 833–834, fields `0x061F`, `0x0628`–`0x062B` and `0x0658`–`0x065C`, reason codes 15, 16 and 18–20) and for the [message requests draft](Capabilities-Messaging-Requests.md) (transactions 829–832, fields `0x0625` and `0x0650`–`0x0657`, reason code 17) are not implemented, and Janus confirms neither bit.
 - **Roster removal encoding.** [Roster Entry (801)](#roster-entry-801) signals a removal with the reserved `DATA_ROSTER_STATE` value `0` (`Removed`); all other values are live relationship states. A removal is therefore a state, not a separate transaction, and a client applying deltas needs no special case for it beyond deleting the row.
 - **Call media.** Once a [Call Accept (819)](#call-accept-819) completes, all subsequent media negotiation and transport follow the [voice chat extension](Capabilities-Voice.md) unchanged; this extension does not alter SDP/ICE/SFU behaviour.
 - **Date encoding.** `DATA_MESSAGE_TIMESTAMP` deliberately uses a plain Unix-epoch UInt64 rather than the legacy Hotline 8-byte date structure, to avoid the 1904-epoch ambiguity described in [DATA_CAPABILITIES](Capabilities.md#date-format-selection). The field is Unix seconds unconditionally: it is a distinct encoding rather than a negotiated reading of the Hotline date, so `CAPABILITY_MODERN_DATES` does not apply to it and a client need not advertise that bit to decode it.
