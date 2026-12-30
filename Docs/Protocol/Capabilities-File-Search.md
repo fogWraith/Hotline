@@ -1,6 +1,6 @@
 # Draft: File Search
 
-> **Status:** Draft proposal for review. **Not adopted.** This draft proposes capability bit 21, transaction type 1030 and field ID `0x0430`. All three are pending allocation. Until the numbers are agreed, use them only between clients and servers whose users and operators have chosen to try this draft.
+> **Status:** Draft. Implemented by the Mobius server and terminal client. Capability bit 21, transaction 1030 and fields `0x0430` and `0x0431` are [reserved for File Search](Capabilities.md#implementation-notes). Transactions 1031–1039 and fields `0x0432`–`0x043F` are reserved for future use by this extension.
 
 > **Conformance language:** The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC 2119](https://datatracker.ietf.org/doc/html/rfc2119).
 
@@ -23,7 +23,6 @@ A client can search the connected server for files and folders by name. Each mat
 - [Examples](#examples)
 - [Interoperability Checks](#interoperability-checks)
 - [Additions to the Tables](#additions-to-the-tables)
-- [Open Questions](#open-questions)
 
 ---
 
@@ -56,7 +55,7 @@ Follow the [field width rules](Capabilities.md#field-width) for the whole mask. 
 
 **Client → Server, request/reply.** Use the ordinary [transaction header](Hotline.md#transaction-header). The request **Type** is 1030 (`0x0406`). The client chooses a nonzero **ID** for this request. The server sends one logical reply with Type 0, Is reply 1 and the same ID. There is no transfer connection.
 
-All integers are unsigned and big-endian. At each level a [parameter list](Hotline.md#parameter-list-header) starts with a two-byte field count. Each field has a two-byte ID, a two-byte length and that many bytes of data. Receivers MUST skip unknown fields by length. A missing required field, a duplicate singleton or an invalid length makes the containing request or reply malformed.
+All integers are unsigned and big-endian. At each level a [parameter list](Hotline.md#parameter-list-header) starts with a two-byte field count. Each field has a two-byte ID, a two-byte length and that many bytes of data. Receivers MUST skip unknown fields by length. A missing required field, a duplicate singleton or an invalid length makes the containing request or reply malformed. The one exception is a missing [error reason](#errors).
 
 ### Request
 
@@ -114,15 +113,17 @@ Each `DATA_FILE_SEARCH_RESULT` (1072) holds one standard Hotline [parameter list
 | 200 (`0x00C8`) | File Name with Info | One | The matching [directory entry](Hotline.md#file-name-with-info-200) |
 | 497 (`0x01F1`) | `DATA_FILESIZE64` | See [Large Files](#large-files) | Unsigned 64-bit size in bytes |
 
-The entry has a four-byte type, four-byte creator, four-byte size, four reserved zero bytes, two-byte name script, two-byte name length and the name. A folder has type `fldr`, a zero creator and a visible child count in place of the size.
+The entry has a four-byte type, four-byte creator, four-byte size, four reserved zero bytes, two-byte name script, two-byte name length and the name. For folders, servers MUST send type `fldr`, four zero bytes for the creator and the visible child count in place of the size. Clients MUST recognise folders by type `fldr` alone and ignore the creator, even if it is `MACS`.
 
 [Text Encoding](Capabilities-Text-Encoding.md#affected-data) treats field 101 (`DATA_STRING`) as text. Search Files uses a dedicated binary field so a generic transcoder can pass the payload through unchanged. A component converting between session encodings MUST parse the result, convert only the embedded names and update all affected lengths. It MUST NOT transcode the container or normalise its line endings.
 
 ### Large Files
 
+A file's size MUST match the size [Get File Name List (200)](Hotline.md#get-file-name-list-200) reports for the same file in the same session. Include the resource fork exactly when the listing includes it.
+
 Use the session's [Large File mode](Capabilities-Large-File.md#get-file-name-list-200) (capability bit 0). This is independent of the incomplete flag in Options.
 
-- **Mode active.** For every file, including a small file, the server MUST include exactly one `DATA_FILESIZE64` inside that file's result, immediately after File Name with Info. It gives the true unsigned 64-bit size. The size in field 200 is the lesser of the true size and `0xFFFFFFFF`. Clients use the 64-bit value. No size field at the outer level can supply a result's size.
+- **Mode active.** For every file, including a small file, the server MUST include exactly one `DATA_FILESIZE64` inside that file's result, immediately after File Name with Info. It gives the full listing size in bytes. The size in field 200 is the lesser of that size and `0xFFFFFFFF`. Clients use the 64-bit value. No size field at the outer level can supply a result's size.
 - **Mode inactive.** The server MUST omit `DATA_FILESIZE64` and exclude files larger than `0xFFFFFFFF` bytes. As in transaction 200, exclude these files from folder counts. This omission alone does not set the incomplete flag.
 - **Folders.** In either mode use the child count in field 200 and omit `DATA_FILESIZE64`.
 
@@ -140,9 +141,18 @@ The server chooses result order and MAY answer later requests on the same connec
 
 ### Errors
 
-For a negotiated Search Files request, the server MUST use the codes below in the four-byte **Error code** of the [transaction header](Hotline.md#transaction-header). Zero means success. A failure carries a nonzero code and Error (100) in the session's text encoding, with no Options or results. Clients MUST check the code first and treat unknown nonzero codes as a general failure. The message is for display only.
+Clients MUST check the **Error code** in the [transaction header](Hotline.md#transaction-header) first. Zero means success. Any nonzero value means failure. Servers SHOULD use 1 for failure.
 
-| Code | Meaning | When to use it |
+If a negotiated Search Files request fails, the server MUST send each of the following fields once and omit Options and results.
+
+| ID | Field | Value |
+|---|---|---|
+| 100 (`0x0064`) | `DATA_ERROR` | Message for display in the session's text encoding |
+| 1073 (`0x0431`) | `DATA_FILE_SEARCH_ERROR` | Reason code, unsigned 16-bit integer, big-endian |
+
+If the reason is missing or unknown, clients MUST treat the reply as Search failed (1). Never infer the reason from the header value.
+
+| Reason | Meaning | When to use it |
 |---|---|---|
 | 1 | Search failed | General failure, including a failure that invalidates collected results |
 | 2 | Invalid request | Malformed fields, invalid query or malformed path encoding |
@@ -160,12 +170,18 @@ The server chooses how to find matches, which entries it makes searchable and ho
 
 **Visibility.** Every result MUST lie within the requested scope as seen by the account. Search MUST NOT reveal names, paths, child counts or other information the account cannot see when browsing. The same rule applies to errors and to results drawn from an index. A search result grants no access to the item.
 
+The server MUST apply the result limit only to matches the account can see. Hidden matches MUST NOT cause the server to set the incomplete flag.
+
+**Repeated searches.** If a new search arrives on the same connection while an earlier one is running, the server MAY stop the earlier search and start the new one. It MUST then send a successful reply under the earlier request's ID with the results found so far and Options bit 0 set, even if there are no results. A server that cannot accept the new search MAY instead reply Busy (4) to the new request and let the earlier one finish.
+
 **Aliases.** A server MAY follow aliases. For example, a server that exposes a shared library through an alias called `Software` can return a match under `Software/Manuals`. The parent path MUST be one the account can use in an ordinary file request. Servers that follow aliases SHOULD guard against circular references.
 
 **Completeness.** A complete search covers the entries eligible for this account, session and server policy. Excluding an ineligible entry, such as an alias the server chooses to skip, does not make the search incomplete. If a limit interrupts the search or truncates its results, the server MUST set Options bit 0 in any successful reply.
 
 ## Client Behaviour
 
+- Clients SHOULD NOT send a request on every keystroke. Wait for the user to press Return or pause typing.
+- Give each outstanding search a distinct transaction ID. If a new query replaces an earlier one, ignore the earlier reply even if it arrives last.
 - Retain the original bytes of the parent components and name. Show the parent beside each match. For [Get File Info (206)](Hotline.md#get-file-info-206) or [Download File (202)](Hotline.md#download-file-202), use that parent as File Path and the entry's name as File Name. To open a folder, append its name as one component and request its listing.
 - Treat each match as a listing entry. The server checks permissions again on every subsequent operation. Handle renamed or deleted entries as in the file browser.
 - On an incomplete reply, tell the user and offer a narrower search. There is no continuation token. A client MAY stop waiting and discard a late reply by ID. This draft defines no cancellation transaction.
@@ -212,7 +228,7 @@ The reply body is 61 bytes. The 49-byte `DATA_FILE_SEARCH_RESULT` contains the c
       01F1 0008 0000000100000000
 ```
 
-The true size is 4,294,967,296 bytes. With Large Files inactive and no other matches, the completed search yields the empty reply below.
+The file listing reports 4,294,967,296 bytes. With Large Files inactive and no other matches, the completed search yields the empty reply below.
 
 **No matches**
 
@@ -231,11 +247,13 @@ The true size is 4,294,967,296 bytes. With Large Files inactive and no other mat
 **Busy**
 
 ```text
-00 01 0000 0000002A 00000004 0000000A 0000000A
-0001 0064 0004 42757379
+00 01 0000 0000002A 00000001 00000010 00000010
+0002
+  0064 0004 42757379
+  0431 0002 0004
 ```
 
-The header carries error code 4. The four bytes in field 100 spell `Busy`.
+The header's error code 1 indicates failure. Field 100 spells `Busy` and field 1073 gives reason 4. The body is 16 bytes.
 
 ## Interoperability Checks
 
@@ -253,10 +271,15 @@ Unless a check specifies otherwise, use searchable entries and allow the search 
 | Search for `?` when a Mac Roman listing substitutes `?` in an addressable name | Match the visible name |
 | Pass the example reply through a generic Mac Roman text converter | The entire `0x0430` payload is unchanged, including `00 0A` |
 | List a 256-byte name or a file under a 256-byte parent component | Neither is searchable. This exclusion alone leaves Options bit 0 clear. |
+| Receive a folder of type `fldr` with creator `MACS` | Accept the reply and treat the entry as a folder |
+| List and search for a file with a resource fork in the same session | Both report the same file size |
 | Search for a 4 GiB file with Large Files off, then on | Omit it without marking the reply incomplete, then return the clamped size and exact nested 64-bit size |
 | Search for two files of different sizes with Large Files active | Each result has its own field 497, including for small files |
 | Put a matching file in a restricted Drop Box | A search from above omits the file. Naming the Drop Box as the starting folder returns Folder unavailable (3), as for a missing folder. |
-| Receive Busy (4) and Invalid request (2) with the same message text | Only Busy signals that a later retry may succeed. |
+| Limit results to one with one visible match and several hidden matches | Return the visible match with Options bit 0 clear, regardless of traversal order |
+| Receive two failures with header code 1 and identical text, but reasons 4 and 2 in field 1073 | Distinguish Busy from Invalid request by field 1073 |
+| Receive a failure with no field 1073 or an unknown reason in that field | Treat the failure as Search failed (1) |
+| Replace search A with B while A is running and the server stops A | The server replies to A with Options bit 0 set and to B under its own ID. The client ignores the reply to A even if it arrives last. |
 | Complete a later file listing before a search | Each reply carries the ID of its own request |
 | Search a tree containing a folder alias | Either traversal policy is valid. Any matches through the alias have usable, account-visible paths. |
 | Exclude aliases by policy and finish searching all eligible entries | Options bit 0 clear |
@@ -268,7 +291,7 @@ Unless a check specifies otherwise, use searchable entries and allow the search 
 
 ## Additions to the Tables
 
-All three entries are **proposed, pending allocation**. [Defined Capability Bits](Capabilities.md#defined-capability-bits) lists bit 21 as proposed for File Search. Transaction 1030 and field `0x0430` follow the [Device Proof reservations](Capabilities.md#implementation-notes) through transaction 1029 and field `0x042F` respectively. The transaction type and field ID spaces are separate.
+[Defined Capability Bits](Capabilities.md#defined-capability-bits) reserves bit 21 for this draft. The [transaction and field reservations](Capabilities.md#implementation-notes) follow the Device Proof ranges.
 
 | Bit | Mask | Name | Description | Specification |
 |---|---|---|---|---|
@@ -281,9 +304,6 @@ All three entries are **proposed, pending allocation**. [Defined Capability Bits
 | ID | Name | Type | Description |
 |---|---|---|---|
 | 1072 (`0x0430`) | `DATA_FILE_SEARCH_RESULT` | Binary, repeatable | One nested parameter list per match in a Search Files reply |
+| 1073 (`0x0431`) | `DATA_FILE_SEARCH_ERROR` | UInt16 | [Reason](#errors) for a failed Search Files request |
 
-No new access bits or transfer formats are requested.
-
-## Open Questions
-
-Can capability bit 21, transaction type 1030 and field ID `0x0430` be set aside together? Does any client or server already use one of these numbers for another extension?
+No new access bits or transfer formats are required.
