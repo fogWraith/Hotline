@@ -1,6 +1,6 @@
 # DATA_CAPABILITIES – Session Capability Negotiation
 
-> Last updated: November 11, 2026
+> Last updated: December 30, 2026
 
 `DATA_CAPABILITIES` is a field used during the Hotline login sequence to negotiate protocol extensions between client and server. Each extension is represented by a single bit in a bitmask, allowing both sides to advertise and confirm support for specific features.
 
@@ -93,7 +93,8 @@ If `DATA_CAPABILITIES` is absent from either the request or reply, no extension 
 | 18 | `0x00040000` | `CAPABILITY_REPLIES` | **Reserved**, not adopted. Proposed by the [replies draft](Capabilities-Replies.md): a line or message names the one it answers in `DATA_REPLY_TO`, and an author may be notified of replies (717, 718). Only alongside bits 1 and 17, and never on a server link. A server MUST NOT confirm it unless it implements that draft. | See [Replies Draft](Capabilities-Replies.md) |
 | 19 | `0x00080000` | `CAPABILITY_REACTIONS` | **Reserved**, not adopted. Proposed by the [reactions draft](Capabilities-Reactions.md): emoji reactions on chat lines and messages (710–712). Only alongside bits 1 and 17, and never on a server link. A server MUST NOT confirm it unless it implements that draft. | See [Reactions Draft](Capabilities-Reactions.md) |
 | 20 | `0x00100000` | `CAPABILITY_SERVER_EMOJI` | **Reserved**, not adopted. Proposed by the [server emoji draft](Capabilities-Server-Emoji.md): a server's own emoji catalog (713–716), `DATA_EMOJI_REFS` marking `:name:` in text, and, with bit 19, reaction keys. Only alongside bit 1, and never on a server link. A server MUST NOT confirm it unless it implements that draft. | See [Server Emoji Draft](Capabilities-Server-Emoji.md) |
-| 21–63 | - | *Reserved* | Available for future extensions | - |
+| 21 | `0x00200000` | `CAPABILITY_FILE_SEARCH` | **Draft**, implemented in Mobius. Search Files (1030) finds files and folders by name beneath an optional starting folder. A server MUST NOT confirm this bit unless the client offered it and MUST NOT confirm it on a server link (bit 11). | See [File Search Draft](Capabilities-File-Search.md) |
+| 22–63 | - | *Reserved* | Available for future extensions | - |
 
 ---
 
@@ -142,6 +143,7 @@ If the server does not support any of the client's advertised capabilities, `DAT
 | Instant messaging | `DATA_CAPABILITIES` bit 6 (+ optional bit 7 for direct transfer) + server config (`Messaging.Enabled`) + `AccessMessaging` (bit 58) permission |
 | Video chat | `DATA_CAPABILITIES` bit 10, requires bit 2 + server config (`EnableVideo`, requires `EnableVoice`) + `AccessVideoChat` (bit 59) for camera, `AccessScreenShare` (bit 60) for screen share |
 | Ranged download | `DATA_CAPABILITIES` bit 12; independent of bit 0, which only widens the range fields to 64 bits |
+| File search (draft) | `DATA_CAPABILITIES` bit 21, independent of all other bits. The client MUST wait for server confirmation and completion of login before sending Search Files. |
 | HOPE secure login | Dedicated HOPE field IDs (0x0E01–0x0E04, 0x0EC1–0x0ECA) |
 | Colored nicknames | Implicit opt-in (client sends `DATA_COLOR` in Set Client User Info) |
 | GIF icons | No negotiation - feature is always available if server supports it |
@@ -152,9 +154,9 @@ If the server does not support any of the client's advertised capabilities, `DAT
 
 ## Implementation Notes
 
-- **Server-side overrides:** The server may grant capabilities beyond what the client advertises. For example, a server may enable large-file mode for known clients (via a whitelist) even if they did not set `CAPABILITY_LARGE_FILES`. Similarly, a global toggle can enable a capability for all clients. This does **not** extend to `CAPABILITY_MODERN_DATES`, which selects a wire format the client must already be able to parse; see [Date Format Selection](#date-format-selection).
-- **Bit width:** Bits 0–12 and 16 are defined and bits 13–15 and 17–20 are reserved for drafts, so a 2-byte field is full and a session that sets bit 16 sends 4 bytes, as [Field Width](#field-width) gives. An 8-byte field provides 64 capability slots.
-- **Numbers beside the bits.** The device proof draft (bit 14) has transactions 1020–1021 and fields `0x0420`–`0x0424`, with 1022–1029 and `0x0425`–`0x042F` reserved for its growth. No other document lists them, so they are recorded here. The structured chat family (bits 17–20) is reserved transactions 710–719, fields `0x0F20`–`0x0F4F` and Chat History sub-field types `0x0020`–`0x002F`; the [structured chat draft](Capabilities-Structured-Chat.md#additions-to-the-tables) divides them among its four drafts. Their access bits, React and Manage Emoji, are not allocated.
+- **Server-side overrides:** The server may grant capabilities beyond what the client advertises. For example, a server may enable large-file mode for known clients (via a whitelist) even if they did not set `CAPABILITY_LARGE_FILES`. Similarly, a global toggle can enable a capability for all clients. This does **not** extend to `CAPABILITY_MODERN_DATES`, which selects a wire format the client must already be able to parse; see [Date Format Selection](#date-format-selection). The [File Search draft](Capabilities-File-Search.md#negotiation) also forbids server-side overrides for `CAPABILITY_FILE_SEARCH`.
+- **Bit width:** Bits 0–12 and 16 are defined. Bits 13–15 and 17–21 are reserved for drafts. A sender whose highest set bit is 16–21 uses 4 bytes (see [Field Width](#field-width)). An 8-byte field provides 64 capability slots.
+- **Numbers beside the bits.** The device proof draft (bit 14) has transactions 1020–1021 and fields `0x0420`–`0x0424`, with 1022–1029 and `0x0425`–`0x042F` reserved for its growth. No other document lists them, so they are recorded here. The structured chat family (bits 17–20) is reserved transactions 710–719, fields `0x0F20`–`0x0F4F` and Chat History sub-field types `0x0020`–`0x002F`; the [structured chat draft](Capabilities-Structured-Chat.md#additions-to-the-tables) divides them among its four drafts. Their access bits, React and Manage Emoji, are not allocated. The [File Search draft](Capabilities-File-Search.md#additions-to-the-tables) (bit 21) has transaction 1030 (Search Files) and fields `0x0430` (1072, `DATA_FILE_SEARCH_RESULT`) and `0x0431` (1073, `DATA_FILE_SEARCH_ERROR`). Transactions 1031–1039 and fields `0x0432`–`0x043F` are reserved for its growth.
 - **Unknown bits:** Both client and server should ignore bits they do not recognise. Do not reject a connection because of unknown capability bits.
 - **Absence handling:** If `DATA_CAPABILITIES` is not present in the login request, the server should treat the client as having zero capabilities. If not present in the reply, the client should treat the session as standard mode.
 
