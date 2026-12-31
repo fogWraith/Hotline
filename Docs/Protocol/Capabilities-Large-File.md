@@ -1,6 +1,6 @@
 # Large File Extension
 
-> Last updated: October 29, 2026
+> Last updated: December 31, 2026
 
 > **Conformance language:** The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in [RFC 2119](https://datatracker.ietf.org/doc/html/rfc2119).
 
@@ -68,7 +68,7 @@ Adds 64-bit sizing to control-plane fields (transactions) and transfer-plane hea
 
 ## Legacy Field Reference
 
-This extension adds 64-bit companion fields alongside existing 32-bit fields. For implementors' convenience, the legacy field IDs referenced throughout this document are listed here. Full definitions are in [Hotline.md](../Hotline.md).
+This extension adds 64-bit companion fields alongside existing 32-bit fields. For implementors' convenience, the legacy field IDs referenced throughout this document are listed here. Full definitions are in [Hotline.md](Hotline.md).
 
 | ID (hex) | Decimal | Name | Width | Used In |
 |---|---|---|---|---|
@@ -187,8 +187,8 @@ The HTXF handshake is a 16-byte base header sent at the start of each transfer c
 |---|---|---|
 | 0–3 | 4 | Protocol tag (`HTXF`) |
 | 4–7 | 4 | Transfer reference number (from control plane) |
-| 8–11 | 4 | Transfer length (legacy 32-bit) |
-| 12–15 | 4 | Flags |
+| 8–11 | 4 | Transfer length (legacy 32-bit); see *Transfer length* below |
+| 12–15 | 4 | Flags. The upper two bytes are the base protocol's transfer type; see *Transfer type* below |
 | 16 | 8 | *Optional* - 64-bit transfer length (only when `HTXF_FLAG_SIZE64` is set) |
 | next | 40 | *Optional* - resume digest (only when `HTXF_FLAG_RESUME` is set); see [Resume Digest](#resume-digest) |
 
@@ -217,6 +217,9 @@ Blocks are also sent **in the clear**, ahead of any transport encryption negotia
 - **Why every flag is gated:** the flags do not request a capability, they *declare how the bytes that follow are framed*. An unauthorised `HTXF_FLAG_SIZE64` desynchronises the stream immediately, because the server either consumes eight payload bytes as a length or reads a length that was never sent. `HTXF_FLAG_LARGE_FILE`, `HTXF_FLAG_RESUME` and `HTXF_FLAG_FFO` are more dangerous precisely because they do not: the server accepts a well-formed transfer, stores the wrong bytes, and reports success. The first decides whether the payload is wrapped; the second decides whether it starts at byte zero; the third decides whether an upload's wrapper is there to be parsed at all. Getting any of them wrong yields a file of plausible size that is corrupt inside. See [Unauthorised `HTXF_FLAG_LARGE_FILE`](#unauthorised-htxf_flag_large_file).
 - **Flag relationship:** `HTXF_FLAG_LARGE_FILE` is the base flag; `HTXF_FLAG_SIZE64`, `HTXF_FLAG_RESUME` and `HTXF_FLAG_FFO` are only valid when it is also set, and authorising a client for large files authorises all four. A client MAY set `HTXF_FLAG_LARGE_FILE` alone - without `HTXF_FLAG_SIZE64` for transfers where a 32-bit length suffices, without `HTXF_FLAG_RESUME` whenever it is sending a whole file, and without `HTXF_FLAG_FFO` for an upload that has no forks or metadata worth keeping. The server determines the transfer direction from its stored transfer state, not from which flags are present.
 - When the total transfer length exceeds `0xFFFFFFFF`, set the legacy length field (bytes 8–11) to **zero** and carry the full length in the optional 64-bit field and in the control-plane `DATA_*64` objects. This prevents unintended clamping of the transfer.
+- **Transfer length:** when `HTXF_FLAG_SIZE64` is set, the 64-bit length is the one that counts. The legacy field beside it is zero, or the same length if that fits in 32 bits. Clients SHOULD send zero. Servers MUST accept either, and MAY reject a legacy length that is neither.
+- **Transfer length of downloads and folders:** only a file upload needs a length. In the base protocol the client sends zero for a download and for a folder in either direction, and it MAY do so here too, with `HTXF_FLAG_LARGE_FILE` alone. Servers MUST accept that for a folder and SHOULD accept it for a file download. A client that does send a length sends the one agreed on the control connection: the transfer size in the server's reply for a download, the one in its own request for a folder upload.
+- **Transfer type:** the base protocol puts a 2-byte transfer type in bytes 12–13: `1` for a folder in either direction, `2` for the banner, and `0` otherwise. In the 32-bit flags word those are bits 16–31, so they are not flags, and no flag will be defined there. In large-file mode a client MAY send the type or leave it zero: a folder's flags word can be `0x00010001` or `0x00000001`. Servers MUST accept both and MUST leave these bits out when they check for unknown flags. The reference number already says which transfer it is.
 
 ### Flattened File Object (FFO)
 
