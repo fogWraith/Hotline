@@ -1,6 +1,6 @@
 # Hotline Tracker Protocol - Version 3
 
-> Last updated: October 1, 2026
+> Last updated: January 2, 2027
 
 **A modernized tracker protocol for the Hotline Connect ecosystem**
 
@@ -151,6 +151,8 @@ TCP connections SHOULD use TLS 1.3 (or TLS 1.2 minimum). The tracker presents a 
 **Fallback:** If TLS negotiation fails, the tracker MAY accept plaintext connections for v1/v2 backward compatibility. A v3-only tracker MAY refuse plaintext entirely.
 
 **Client behavior:** A v3 client SHOULD attempt TLS first on port 5498. If the connection fails, retry without TLS and treat the tracker as v1.
+
+**Between trackers:** Federation connections follow their own rules for certificates and never fall back (see [Federation over TLS](Tracker-Federation.md#federation-over-tls)).
 
 ### DTLS for UDP
 
@@ -412,6 +414,7 @@ Servers MAY include any of the following TLV fields in the extension block:
 | 0x0800   | `REG_TOKEN`        | bytes  | Registration token (from previous ack, if available) |
 | 0x0801   | `HMAC_SHA256`      | bytes  | HMAC-SHA256 signature over the datagram              |
 | 0x0802   | `NONCE`            | bytes  | 8-byte nonce for replay protection                   |
+| 0x0803   | `SIGNED_AT`        | u32    | Unix timestamp of when the datagram was signed       |
 
 All fields are optional. A minimal v3 registration contains only the v1-compatible header and strings (with version set to `0x0003`), plus the extension magic and a count of 0.
 
@@ -473,9 +476,17 @@ A server can request immediate removal from the listing by sending a v3 registra
 
 The deregistration datagram uses the standard v3 format: v1-compatible header, Pascal strings (may be empty), H3 extension magic, and TLV fields including `DEREGISTER`. The `Port` and `PassID` fields in the v1 header MUST match the registered entry.
 
-If the server has a `REG_TOKEN`, it SHOULD include it in the deregistration datagram to authenticate the request.
+If the server has a `REG_TOKEN`, it SHOULD include it in the deregistration datagram to authenticate the request. A tracker that issued one refuses the request without it, as described below.
 
-The tracker removes the entry immediately and MAY send an acknowledgment with `ACK_OK`.
+A deregistration has to pass the same checks as a registration: bans, the tracker password and the tracker's authentication mode. Because a UDP source address can be forged, the tracker SHOULD also require proof that the request comes from the server it removes:
+
+| The entry                         | The request is accepted                                                             |
+|-----------------------------------|-------------------------------------------------------------------------------------|
+| Was registered with a signature   | Only with a valid HMAC signature, and then as below                                 |
+| Has a `REG_TOKEN`                 | With that token. A signed request from the entry's own address MAY leave it out     |
+| Has no `REG_TOKEN`                | From the entry's own address. From any other address only with a valid HMAC signature |
+
+The tracker removes the entry immediately and MAY send an acknowledgment with `ACK_OK`. It answers a refused request with `ACK_DENIED`, and the entry then expires as usual.
 
 ### Registration Authentication
 
@@ -483,7 +494,7 @@ v3 supports HMAC-based authentication alongside the legacy v1 plaintext password
 
 1. **Shared secret:** The server and tracker share a pre-configured password/key.
 2. **HMAC computation:** The server computes HMAC-SHA256 over the entire datagram, with the `HMAC_SHA256` TLV value replaced by 32 zero bytes as a placeholder during computation.
-3. **Nonce:** The server includes an 8-byte random nonce (`NONCE` TLV) in every registration. The tracker rejects datagrams with recently-seen nonces (replay protection window of 10 minutes).
+3. **Nonce and time:** The server includes an 8-byte random nonce (`NONCE` TLV) in every registration, and SHOULD include the current time (`SIGNED_AT` TLV). The tracker rejects datagrams with a recently seen nonce or a time that is too far off (see [Replay Protection](#replay-protection)).
 4. **Verification:** The tracker extracts the HMAC, zeros the field, recomputes HMAC-SHA256 over the modified datagram, and compares using **constant-time comparison**. Mismatch → reject with `ACK_DENIED`.
 
 **Fallback:** The v1 password field is still present in the datagram. If a server includes both a v1 password and an HMAC, the v3 tracker uses the HMAC and ignores the plaintext password. If only the v1 password is present (no HMAC TLV), the tracker falls back to plaintext comparison.
@@ -790,7 +801,7 @@ These fields are set by the tracker, not by the registering server. They MUST NO
 When DTLS is not available, the server SHOULD sign its registration datagrams using HMAC-SHA256:
 
 1. Generate an 8-byte random nonce.
-2. Include the nonce as `NONCE` TLV (0x0802) in the extension block.
+2. Include the nonce as `NONCE` TLV (0x0802) and the current time as `SIGNED_AT` TLV (0x0803) in the extension block.
 3. Compute HMAC-SHA256 over the complete datagram, with the `HMAC_SHA256` TLV present but its value set to 32 zero bytes as a placeholder.
 4. Replace the placeholder with the actual HMAC value.
 5. Send the datagram.
@@ -800,15 +811,31 @@ The tracker verifies by:
 1. Extracting the HMAC TLV value, replacing it with 32 zero bytes.
 2. Computing HMAC-SHA256 over the modified datagram using the shared secret.
 3. Comparing the computed HMAC to the extracted value using **constant-time comparison**.
-4. Checking the nonce against a sliding window of recently seen nonces.
+4. Once the signature is known to be valid, checking the time and the nonce as described in [Replay Protection](#replay-protection).
+
+**Signed entries stay signed.** Once an entry has been registered with a valid signature, the tracker SHOULD accept changes to it only from signed datagrams. This covers heartbeats, moves to another address and deregistration, in every protocol version, and anything else is refused (with `ACK_DENIED` for v3). Without this rule signing protects nothing on a tracker that also accepts unsigned registrations, because a forged v1 datagram could replace the entry. A refused datagram doesn't count as a heartbeat, so a server that stops signing is listed again once its old entry has expired.
 
 ### Replay Protection
 
-The `NONCE` field (8 bytes) provides replay protection:
+Two fields protect signed datagrams against replay. The signature covers both, and in an unsigned datagram neither means anything.
+
+**`NONCE`** (8 bytes) is required in every signed datagram:
 
 - The server generates a unique random nonce for every datagram.
-- The tracker maintains a set of recently seen nonces (keyed by source IP + nonce, with a 10-minute window).
-- Duplicate nonces within the window are rejected.
+- The tracker remembers the nonce of every datagram it accepts as correctly signed, for at least 20 minutes, and rejects any other datagram with the same nonce in that time.
+- The nonce counts on its own, whatever address it came from. Keyed by source IP as well, a captured datagram could be replayed from another address at once.
+
+**`SIGNED_AT`** (u32) is the Unix time at which the server signed the datagram. Without it, a captured datagram can be replayed as soon as the tracker has forgotten its nonce.
+
+- The server SHOULD include it in every signed datagram, including a deregistration, and set it anew each time. A server that doesn't know the time leaves it out.
+- The tracker compares it with its own clock, and rejects the datagram with `ACK_DENIED` if the two are more than 10 minutes apart in either direction. It SHOULD say in `ERROR_MSG` that the clocks differ, and by how much.
+- The tracker MUST NOT reject a signed datagram merely because the field is missing, with one exception: once an entry has been registered with a `SIGNED_AT`, the tracker SHOULD refuse datagrams for that entry without one. This works like the rule for [signed entries](#hmac-signed-registration), and ends in the same way, when the entry expires.
+
+A datagram is therefore acceptable from 10 minutes before the time it carries until 10 minutes after it. That is why nonces have to be remembered for 20 minutes.
+
+**Clocks.** A tracker that checks `SIGNED_AT` needs a synchronized clock, or it refuses every server that sends the field. A server SHOULD log the `ERROR_MSG` of a refusal so that its operator can correct the clock. It SHOULD NOT start leaving the field out instead, because an acknowledgment can be forged.
+
+**Older datagrams.** A datagram captured before its server began to send `SIGNED_AT` can still be replayed when the tracker has no entry that it belongs to. Changing the shared secret makes such datagrams useless.
 
 ### Registration Tokens
 
@@ -819,7 +846,9 @@ The tracker MAY issue a **registration token** (`REG_TOKEN`) in the acknowledgme
 3. Server includes the `REG_TOKEN` in subsequent heartbeats.
 4. Tracker validates the token before accepting heartbeat updates.
 
-**Graceful degradation:** If the server never receives the ack (packet loss, NAT issues), it continues sending heartbeats without a token. The tracker MUST accept tokenless heartbeats from the original source IP - the token enhances security but is not required for basic operation.
+**Graceful degradation:** If the server never receives the ack (packet loss, NAT issues), it continues sending heartbeats without a token. The tracker MUST accept tokenless heartbeats from the original source IP - the token enhances security but is not required for basic operation. This tolerance covers heartbeats only; see [Explicit Deregistration](#explicit-deregistration) for removal.
+
+When the tracker accepts a heartbeat without a token from a server that was issued one, it SHOULD repeat the token in the acknowledgment. A server that missed the first acknowledgment, or was restarted since, learns it that way.
 
 ### Rate Limiting
 
@@ -888,7 +917,7 @@ Recommended log events (in addition to v1 recommendations):
 1. Continue sending v1 registrations to v1 trackers.
 2. For v3 trackers: set version to `0x0003`, append the extension magic `0x4833`, and include desired TLV metadata fields.
 3. Handle acknowledgment responses (optional - ignore if not needed).
-4. Implement HMAC signing when the tracker requires it.
+4. Implement HMAC signing when the tracker requires it, with `NONCE` and `SIGNED_AT`.
 5. Support explicit deregistration via `DEREGISTER` TLV.
 
 ### For Client Implementors
@@ -1185,6 +1214,7 @@ Tracker → Client:
 | `0x0800` | `REG_TOKEN`        | bytes  | Security         | Tracker (ack)  |
 | `0x0801` | `HMAC_SHA256`      | bytes  | Security         | Server (reg)   |
 | `0x0802` | `NONCE`            | bytes  | Security         | Server (reg)   |
+| `0x0803` | `SIGNED_AT`        | u32    | Security         | Server (reg)   |
 | `0x0810` | `ERROR_MSG`        | string | Security         | Tracker (ack)  |
 | `0x0811` | `TRACKER_NAME`     | string | Security         | Tracker (ack)  |
 | `0x0820` | `AUTH_LOGIN`       | string | Auth             | Client (list)  |
