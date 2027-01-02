@@ -1,5 +1,7 @@
 # Hotline Tracker Federation (HTFD)
 
+> Last updated: January 2, 2027
+
 **Companion specification to [Tracker Protocol v3](Tracker-Protocol-v3.md)**
 
 ---
@@ -10,7 +12,7 @@ Federation allows trackers to exchange server lists, so a client connected to on
 
 This is an **optional** companion protocol to the v3 tracker protocol. A tracker implementing v3 does not need to support federation.
 
-Federation connections use **TCP on port 5498**, the same port as client listing. The tracker distinguishes federation connections from listing and HTCI connections by the 4-byte magic.
+Federation connections use **TCP on port 5498**, the same port as client listing. The tracker distinguishes federation connections from listing and HTCI connections by the 4-byte magic. They can be encrypted, which is described in [Federation over TLS](#federation-over-tls).
 
 ---
 
@@ -31,6 +33,15 @@ HTFD uses TLV field IDs in the range **0x0700–0x07FF**, reserved by the core v
 | 6      | 2    | Feature flags | u16   | bitmask    | Federation features supported  |
 
 **Responding tracker sends** (8 bytes): Same format, echoing magic and version with its own feature flags.
+
+**Feature flags:**
+
+| Bit | Name        | Meaning                                                    |
+|-----|-------------|------------------------------------------------------------|
+| 0   | `DELTA`     | Supports delta updates                                     |
+| 1   | `SIGNATURE` | Signs its exchange requests with Ed25519 (`FED_SIGNATURE`) |
+
+Other bits are reserved and MUST be sent as 0.
 
 ---
 
@@ -92,11 +103,63 @@ Each tracker has a unique identity for federation:
 | 0x0702   | `TRACKER_DESC`    | string | Tracker description                      |
 | 0x0703   | `TRACKER_CONTACT` | string | Operator contact (email/URL)             |
 | 0x0704   | `TRACKER_POLICY`  | string | URL to tracker policy/terms              |
-| 0x0710   | `FED_SIGNATURE`   | bytes  | Ed25519 signature over the exchange payload |
+| 0x0710   | `FED_SIGNATURE`   | bytes  | 64-byte Ed25519 signature over the exchange request |
+| 0x0720   | `FED_HOP_COUNT`   | u8     | In a server record: how many federation hops it has taken. 1 when the sender is the tracker it registered with |
+| 0x0730   | `FED_SHARED_SECRET` | string | In an exchange request: the secret the two trackers agreed on |
 
-Trackers SHOULD verify the identity of federation peers. Options:
-- **Pre-shared keys:** Both trackers configure each other's `TRACKER_ID` and a shared secret.
-- **Public key signatures:** Each tracker has an Ed25519 keypair. The `TRACKER_ID` is the public key. Signed payloads prove origin.
+`TRACKER_ID` is used in two places. In an exchange request it identifies the sender. In a server record it names the tracker the server registered with (see propagation rule 4).
+
+### Authenticating a Peer
+
+The tracker that receives an exchange request MUST check who sent it before it sends its list. It accepts a peer that its operator has configured, by one or both of:
+
+- **Shared secret:** the request carries the `FED_SHARED_SECRET` configured for that peer. Compare it in constant time.
+- **Signature:** the request carries the `TRACKER_ID` configured for that peer, and a `FED_SIGNATURE` that is valid for it. The `TRACKER_ID` is the peer's Ed25519 public key. Over TLS, the peer's certificate takes the place of the signature.
+
+When both are configured for a peer, both MUST match.
+
+A valid signature proves only that the sender holds the key it names, and anyone can make a key. A `TRACKER_ID` that isn't configured MUST be refused, however well it is signed. The source address is not proof of identity either, and MUST NOT be accepted in place of a secret or signature.
+
+`FED_SIGNATURE` covers all other TLV fields of the request, encoded as they are sent and in the same order. The message type and field count are not covered. The signature field itself is left out of the signed data, wherever it stands.
+
+To refuse a peer, close the connection without a response. Trackers SHOULD log the `TRACKER_ID` of a refused peer, so that an operator can add it after confirming it with the other side.
+
+**Security note:** without TLS, neither credential protects against someone who can read the connection. The secret travels as it is, and a signed request can be repeated. The initiating tracker also can't tell who answers it, so someone who can redirect the connection receives the secret and can send back any list they like. Trackers SHOULD therefore federate over TLS.
+
+### Federation over TLS
+
+Over TLS, each tracker proves who it is with the identity key it already has. Certificate authorities and host names play no part, and there are no certificates to obtain or renew.
+
+A tracker's **identity certificate** is a self-signed X.509 certificate whose public key is the tracker's `TRACKER_ID` (Ed25519). The tracker can make a new one whenever it needs it.
+
+**Configuration:** the two operators agree to use TLS. Each configures the other's `TRACKER_ID`, and that TLS is required for that peer.
+
+**Connecting:**
+
+1. The initiating tracker opens a TCP connection to the usual port and starts a TLS handshake. It offers the ALPN protocol `htfd` (`0x68 0x74 0x66 0x64`) and no other.
+2. The responding tracker recognizes TLS by the first byte (`0x16`, where a connection without TLS starts with the first letter of a magic) and federation by the ALPN protocol. It selects `htfd`, presents its identity certificate and requests one from the initiating tracker.
+3. The initiating tracker checks that `htfd` was selected, and that the public key in the certificate is the `TRACKER_ID` configured for this peer. If either is wrong, it closes the connection without sending its own certificate or a request.
+4. The initiating tracker presents its own identity certificate. The responding tracker checks that the public key in it is the `TRACKER_ID` of a configured peer, and closes the connection if it isn't.
+5. The [federation handshake](#federation-handshake) and the exchange follow inside the TLS connection.
+
+Both sides MUST use TLS 1.3, without session resumption or early data (0-RTT). Only the public key in a certificate counts. Its names, dates and issuer MUST be ignored, as the TLS handshake itself proves that the sender holds the key.
+
+A connection that doesn't offer `htfd` is a listing connection, and gets the certificate that the tracker uses for its clients. A tracker can federate over TLS without offering TLS to clients.
+
+**The exchange request** is the same as without TLS, with these differences:
+
+- A `TRACKER_ID` in the request MUST be the one in the sender's certificate. If it isn't, the request is refused.
+- `FED_SIGNATURE` SHOULD be left out, and isn't checked. It doesn't say who it is meant for, so the receiver could pass it on to another tracker that accepts the sender without TLS.
+- If a shared secret is configured for the peer as well, it still has to match.
+
+**No fallback:** for a peer that is configured to use TLS,
+
+- the initiating tracker MUST NOT connect without TLS, whatever made the TLS connection fail. Otherwise anyone who can disturb the connection could make it send the secret in the clear.
+- the responding tracker MUST refuse an exchange request that arrives without TLS, even one with a valid secret or signature. It could be a recorded one.
+
+The advice in the core specification that clients retry without TLS doesn't apply here.
+
+**Proxies:** a proxy that decrypts TLS in front of the tracker can't present the identity certificate. It has to pass federation connections through unopened.
 
 ---
 
